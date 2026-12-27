@@ -1,0 +1,13 @@
+[general]
+name=Old Map Georeferencer
+qgisMinimumVersion=3.22
+supportsQt6=True
+description=Georeference old maps in their own projection, fitted from graticule points, without resampling.
+about=Click graticule intersections, enter lon/lat, and the plugin fits the map projection (conic, azimuthal, polyconic, Bonne, ...) including its parameters. The scan is placed with shift/scale/rotation only, so pixels stay intact. The fitted CRS is registered as a user CRS and set as project CRS. Warp DEM to old map bends a DEM into the scan pixel grid using the GCP residuals, so relief lines up with printed coastlines (e.g. for 3D rendering). Auto grid finds the 1 km grid of Romanian 1:20 000 Lambert-Cholesky sheets automatically, after the method described by Rus et al. (2010). Also available as Processing algorithms.
+version=0.3.1
+author=Răzvan Dogaru
+email=
+category=Raster
+icon=icon.svg
+experimental=True
+tags=georeferencing,historical maps,projection,graticule,raster
