@@ -11,3 +11,6 @@ category=Raster
 icon=icon.svg
 experimental=True
 tags=georeferencing,historical maps,projection,graticule,raster
+homepage=https://github.com/razvan2404/old-map-georeferencer
+repository=https://github.com/razvan2404/old-map-georeferencer
+tracker=https://github.com/razvan2404/old-map-georeferencer/issues
