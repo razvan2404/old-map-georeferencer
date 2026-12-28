@@ -13,9 +13,10 @@ A QGIS plugin that georeferences old maps **in their own projection**, without r
 - **Fits the map projection.** You click graticule intersections and enter their longitude and latitude. The plugin tests 14 projection families (conic, azimuthal, polyconic, Bonne and others) and solves their parameters.
 - **Keeps the scan intact.** The image is placed with shift, scale and rotation only. Lettering, frame and lines stay straight.
 - **Warps the DEM instead of the map.** Paper folds, shrinkage and drawing errors are transferred to the elevation model, so relief lines up with the printed coastlines and rivers. Useful for 3D rendering in Blender.
+- **Finds the map on the sheet.** The frame is detected and turned into an editable polygon, without title, legend, margins and dark scan borders. The relief is clipped to it, so everything outside stays flat.
 - **Finds the grid by itself** on Romanian 1:20 000 *Planuri Directoare de Tragere* (Lambert-Cholesky). Coordinates come from the sheet number.
 
-The three tools are also available in the Processing Toolbox.
+The four tools are also available in the Processing Toolbox.
 
 ## Installation
 
@@ -36,7 +37,10 @@ Requires QGIS 3.22 or newer. Tested on QGIS 3.44, macOS.
 3. If graticule points are too few, use **Add feature**: click a feature on the scan, then its true position.
 4. Press **Fit** with *Auto (try all)*. The log ranks the projections by error and points out suspicious points.
 5. Press **Apply...** to write the georeferenced map.
-6. Press **Warp DEM...** to get a DEM on the same pixel grid as the scan, as 32-bit GeoTIFF and, optionally, 16-bit PNG.
+6. Press **Find frame** to outline the map itself. Look at the polygon; if a side is wrong, edit the layer and save the edits.
+7. Press **Warp DEM...** to get a DEM on the same pixel grid as the scan, as 32-bit GeoTIFF and, optionally, 16-bit PNG. The relief is clipped to the frame. If you skip step 6, the frame is detected during this step.
+
+*Outside the frame* sets the height of the margins: 0 m, or 0 m with the relief lowered to its lowest point, so a mountain map does not stand on a pedestal.
 
 `Save .points` writes a file that the QGIS Georeferencer can also read.
 
@@ -49,6 +53,8 @@ Press **Auto grid...** and enter the four-digit sheet number, for example `4371`
 - The datum shift of the Lambert-Cholesky sheets is not documented at the source. A sheet can be displaced by tens of metres against modern data. If you know the shift, replace `+towgs84=0,0,0` in the projection.
 - The best-fitting projection is not always the one used by the original cartographers. Several families can give almost the same error on a small area.
 - Maps without a graticule or a known grid need identifiable features and give weaker results.
+
+- Frame detection needs straight frame lines or a scan cropped at the frame. Round maps, maps without a frame and photographs taken at an angle need a polygon drawn by hand.
 
 ## Method and credits
 
@@ -73,6 +79,7 @@ Plugin QGIS care georeferențiază hărți vechi **în proiecția lor originală
 - **Găsește proiecția.** Dai clic pe intersecțiile dintre meridiane și paralele și scrii coordonatele. Pluginul încearcă 14 familii de proiecții și le calculează parametrii.
 - **Păstrează harta neatinsă.** Scanarea este doar deplasată, scalată și rotită.
 - **Deformează relieful, nu harta.** Modelul de altitudini se potrivește după desenul vechi, util pentru randări 3D în Blender.
+- **Găsește cadrul hărții.** Titlul, legenda și marginile sunt lăsate deoparte, iar relieful este decupat automat după harta propriu-zisă. Poligonul poate fi corectat.
 - **Recunoaște singur caroiajul** Planurilor Directoare de Tragere 1:20.000, pornind de la numărul foii.
 
 **Instalare:** descarcă `old_map_georeferencer.zip` din pagina **Releases**, apoi în QGIS alege *Plugins > Manage and Install Plugins... > Install from ZIP*.

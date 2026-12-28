@@ -26,7 +26,8 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 from qgis.core import (Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsPointXY,
-                       QgsProcessingFeedback, QgsProject, QgsRasterLayer)
+                       QgsFillSymbol, QgsProcessingFeedback, QgsProject,
+                       QgsRasterLayer, QgsVectorLayer)
 from qgis.gui import QgsDockWidget, QgsMapLayerComboBox, QgsMapToolEmitPoint, QgsVertexMarker
 
 from . import core, gridlines
@@ -91,6 +92,7 @@ class GeorefDock(QgsDockWidget):
         self._gt = None
         self._georef = False
         self._updating = False
+        self.frame_ids = {}         # raster path -> id of its frame layer
         self._pending = None        # first click of a feature point: (col, row, marker)
 
         self._build_ui()
@@ -159,14 +161,20 @@ class GeorefDock(QgsDockWidget):
         form.addRow(self.chk_upright)
         v.addLayout(form)
 
-        h = QHBoxLayout()
-        for text, slot in (('Load .points', self.load_points), ('Save .points', self.save_points),
-                           ('Auto grid…', self.auto_grid),
-                           ('Fit', self.fit), ('Apply…', self.apply), ('Warp DEM…', self.warp_dem)):
-            b = QPushButton(text)
-            b.clicked.connect(slot)
-            h.addWidget(b)
-        v.addLayout(h)
+        for group in ((('Load .points', self.load_points, ''), ('Save .points', self.save_points, ''),
+                       ('Auto grid…', self.auto_grid, 'Romanian 1:20 000 sheets: find the km grid')),
+                      (('Fit', self.fit, 'Find the projection from the points'),
+                       ('Apply…', self.apply, 'Write the georeferenced map'),
+                       ('Find frame', self.find_frame, 'Outline the map itself, without title, legend '
+                                                       'and margins. The polygon can be edited.'),
+                       ('Warp DEM…', self.warp_dem, 'Bend a DEM to the map and clip it to the frame'))):
+            h = QHBoxLayout()
+            for text, slot, tip in group:
+                b = QPushButton(text)
+                b.setToolTip(tip)
+                b.clicked.connect(slot)
+                h.addWidget(b)
+            v.addLayout(h)
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -560,9 +568,70 @@ class GeorefDock(QgsDockWidget):
         core.write_points(path, self.gcps)
         try:
             import processing
-            processing.execAlgorithmDialog('oldmapgeoref:warpdemtomap', {'MAP': layer, 'GCPS': path})
+            params = {'MAP': layer, 'GCPS': path, 'CLIP': True}
+            fl = self.frame_layer(layer)
+            if fl is not None:
+                if fl.isEditable() and fl.isModified():
+                    self.say('Save the edits of "{}" first.'.format(fl.name()))
+                    return
+                params['FRAME'] = fl
+            processing.execAlgorithmDialog('oldmapgeoref:warpdemtomap', params)
         except Exception as e:
             self.say('Could not open the warp dialog: {}'.format(e))
+
+    # -------------------------------------------------------- map frame
+    def frame_layer(self, layer):
+        """Frame polygon made for this raster, if it is still in the project."""
+        lid = self.frame_ids.get(core.layer_path(layer))
+        return QgsProject.instance().mapLayer(lid) if lid else None
+
+    def find_frame(self):
+        layer = self.layer_combo.currentLayer()
+        if layer is None or not self._georef:
+            self.say('Select the georeferenced map (output of Apply or Auto grid) first.')
+            return
+        src = core.layer_path(layer)
+        base = os.path.splitext(src)[0] + '_frame'
+        if not os.access(os.path.dirname(src) or '.', os.W_OK):
+            folder = QFileDialog.getExistingDirectory(self, 'Folder for the frame polygon')
+            if not folder:
+                return
+            base = os.path.join(folder, os.path.basename(base))
+        out, n = base + '.gpkg', 1                   # never overwrite an edited frame
+        while os.path.exists(out):
+            n += 1
+            out = '{}_{}.gpkg'.format(base, n)
+        fb = QgsProcessingFeedback()
+        lines = []
+        fb.pushInfo = lines.append
+        fb.reportError = lambda t, fatalError=False: lines.append(t)
+        self.say('Looking for the map frame…')
+        QApplication.processEvents()
+        QApplication.setOverrideCursor(_e(Qt, 'CursorShape', 'WaitCursor'))
+        try:
+            import processing
+            processing.run('oldmapgeoref:detectmapframe',
+                           {'INPUT': layer, 'BEYOND': True, 'OUTPUT': out}, feedback=fb)
+        except Exception as e:
+            self.say('\n'.join(lines + ['Find frame failed: {}'.format(e)]))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.say('\n'.join(lines))
+        new = QgsVectorLayer(out, os.path.splitext(os.path.basename(out))[0], 'ogr')
+        if not new.isValid():
+            self.say('The frame was written but could not be loaded: ' + out)
+            return
+        try:
+            new.renderer().setSymbol(QgsFillSymbol.createSimple(
+                {'style': 'no', 'outline_color': '230,0,200', 'outline_width': '0.7'}))
+        except Exception:
+            pass
+        QgsProject.instance().addMapLayer(new)
+        self.frame_ids[src] = new.id()
+        self.layer_combo.setLayer(layer)
+        self.say('Saved: {}\nCheck the outline. To correct it, edit the layer and save the edits.\n'
+                 'Next: Warp DEM…'.format(os.path.basename(out)))
 
     # -------------------------------------------------------- automatic grid
     def auto_grid(self):
@@ -621,5 +690,5 @@ class GeorefDock(QgsDockWidget):
         if new.isValid():
             QgsProject.instance().addMapLayer(new)
             self.layer_combo.setLayer(new)
-        self.say('Saved next to the scan:\n  {}\n  {}\nNext: Warp DEM…'.format(
+        self.say('Saved next to the scan:\n  {}\n  {}\nNext: Find frame, then Warp DEM…'.format(
             os.path.basename(points), os.path.basename(out)))

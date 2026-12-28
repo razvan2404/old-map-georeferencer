@@ -4,11 +4,16 @@ import os
 import numpy as np
 from osgeo import gdal
 
-from qgis.PyQt.QtCore import QCoreApplication
+from qgis.PyQt.QtCore import QCoreApplication, QVariant
 from qgis.PyQt.QtGui import QIcon
 from qgis.core import (
     Qgis,
     QgsCoordinateReferenceSystem,
+    QgsFeature,
+    QgsField,
+    QgsFields,
+    QgsGeometry,
+    QgsProcessing,
     QgsProcessingAlgorithm,
     QgsProcessingException,
     QgsProcessingOutputNumber,
@@ -16,6 +21,8 @@ from qgis.core import (
     QgsCoordinateTransform,
     QgsPointXY,
     QgsProcessingParameterBoolean,
+    QgsProcessingParameterFeatureSink,
+    QgsProcessingParameterFeatureSource,
     QgsProcessingParameterFileDestination,
     QgsProcessingParameterNumber,
     QgsProcessingUtils,
@@ -30,11 +37,19 @@ from qgis.core import (
     QgsProcessingParameterRasterLayer,
     QgsProcessingProvider,
     QgsProject,
+    QgsWkbTypes,
 )
 
-from . import core, gridlines, warp
+from . import core, frame, gridlines, warp
 
 ICON = os.path.join(os.path.dirname(__file__), 'icon.svg')
+try:
+    POLYGONS = Qgis.ProcessingSourceType.VectorPolygon
+except AttributeError:
+    POLYGONS = QgsProcessing.TypeVectorPolygon
+OUTSIDE = ['0 m (sea level)',
+           '0 m, with the relief lowered so that its lowest point is 0 (no pedestal)',
+           'NoData']
 
 
 class OldMapProvider(QgsProcessingProvider):
@@ -42,6 +57,7 @@ class OldMapProvider(QgsProcessingProvider):
         self.addAlgorithm(FitProjectionGeoreference())
         self.addAlgorithm(WarpDemToMap())
         self.addAlgorithm(AutoGridGeoreference())
+        self.addAlgorithm(DetectMapFrame())
 
     def id(self):
         return 'oldmapgeoref'
@@ -185,6 +201,9 @@ class WarpDemToMap(QgsProcessingAlgorithm):
     DEM = 'DEM'
     WIDTH = 'WIDTH'
     SMOOTH = 'SMOOTH'
+    CLIP = 'CLIP'
+    FRAME = 'FRAME'
+    OUTSIDE = 'OUTSIDE'
     OUTPUT = 'OUTPUT'
     PNG = 'PNG'
 
@@ -213,6 +232,9 @@ class WarpDemToMap(QgsProcessingAlgorithm):
             'Width 0 = same size as the scan.\n'
             'Smoothing 0 = output passes exactly through every GCP; raise it (e.g. 0.001) '
             'if one point pulls the relief locally.\n\n'
+            'Clip to the map frame: the relief is kept only inside the map itself; title, legend '
+            'and margins stay flat. With no polygon layer the frame is detected automatically. '
+            'To correct it, run "Detect map frame", edit the polygon and choose it here.\n\n'
             'Optional 16-bit PNG: heightmap for Blender, min..max stretched to 0..65535.'
         )
 
@@ -229,6 +251,12 @@ class WarpDemToMap(QgsProcessingAlgorithm):
             self.SMOOTH, self.tr('Smoothing'),
             QgsProcessingParameterNumber.Double if not hasattr(Qgis, 'ProcessingNumberParameterType')
             else Qgis.ProcessingNumberParameterType.Double, defaultValue=0.0, minValue=0.0))
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.CLIP, self.tr('Clip to the map frame'), defaultValue=True))
+        self.addParameter(QgsProcessingParameterFeatureSource(
+            self.FRAME, self.tr('Map frame polygon (empty = detect automatically)'), [POLYGONS], optional=True))
+        self.addParameter(QgsProcessingParameterEnum(
+            self.OUTSIDE, self.tr('Outside the frame'), options=OUTSIDE, defaultValue=0))
         self.addParameter(QgsProcessingParameterRasterDestination(self.OUTPUT, self.tr('Warped DEM (GeoTIFF)')))
         self.addParameter(QgsProcessingParameterFileDestination(
             self.PNG, self.tr('16-bit PNG heightmap'), fileFilter='PNG (*.png)', optional=True,
@@ -261,6 +289,12 @@ class WarpDemToMap(QgsProcessingAlgorithm):
         out_h = int(round(map_h * out_w / float(map_w)))
         f = map_w / float(out_w)
         smooth = self.parameterAsDouble(parameters, self.SMOOTH, context)
+
+        rings = None
+        if self.parameterAsBool(parameters, self.CLIP, context):
+            rings = self.frame_rings(parameters, context, feedback, gt)
+            rings = [q / f for q in rings]
+        outside = self.parameterAsEnum(parameters, self.OUTSIDE, context)
 
         # GCPs -> true map coordinates
         lon, lat, col, row, en, note = core.read_points(self.parameterAsFile(parameters, self.GCPS, context))
@@ -327,6 +361,7 @@ class WarpDemToMap(QgsProcessingAlgorithm):
         ob = out.GetRasterBand(1)
         ob.SetNoDataValue(nodata)
         vmin, vmax = np.inf, -np.inf
+        missing = 0
         block = 256
         for i0 in range(0, out_h, block):
             if feedback.isCanceled():
@@ -335,22 +370,41 @@ class WarpDemToMap(QgsProcessingAlgorithm):
             Xb = warp.interp_rows(GX, step, i0, i1, out_w)
             Yb = warp.interp_rows(GY, step, i0, i1, out_w)
             vals = warp.bilinear(dem, valid, dem_gt, Xb, Yb, nodata)
+            if rings is not None:
+                ins = frame.inside_rows(rings, i0, i1, out_w)
+                missing += int((ins & (vals == nodata)).sum())
+                vals[~ins] = nodata
             ok = vals != nodata
             if ok.any():
                 vmin = min(vmin, float(vals[ok].min()))
                 vmax = max(vmax, float(vals[ok].max()))
             ob.WriteArray(vals.astype(np.float32), 0, i0)
             feedback.setProgress(40 + 50.0 * i1 / out_h)
+        feedback.pushInfo('Elevation range: {:.1f} .. {:.1f}'.format(vmin, vmax))
+        if missing:
+            feedback.reportError('WARNING: {} pixels inside the frame have no elevation. '
+                                 'The DEM does not cover the whole map.'.format(missing))
+        if rings is not None and outside != 2 and np.isfinite(vmin) and not feedback.isCanceled():
+            base = vmin if outside == 1 else 0.0
+            for i0 in range(0, out_h, block):
+                i1 = min(out_h, i0 + block)
+                a = ob.ReadAsArray(0, i0, out_w, i1 - i0).astype(np.float64)
+                ins = frame.inside_rows(rings, i0, i1, out_w)
+                a = np.where(a == nodata, np.where(ins, nodata, 0.0), a - base)
+                ob.WriteArray(a.astype(np.float32), 0, i0)
+            vmin, vmax = min(vmin - base, 0.0), max(vmax - base, 0.0)
+            feedback.pushInfo('Outside the frame: 0 m.' + (
+                ' Relief lowered by {:.1f} m.'.format(base) if base else ''))
+            feedback.pushInfo('Range in the file: {:.1f} .. {:.1f}'.format(vmin, vmax))
         ob.FlushCache()
         out = None
-        feedback.pushInfo('Elevation range: {:.1f} .. {:.1f}'.format(vmin, vmax))
 
         png = self.parameterAsFileOutput(parameters, self.PNG, context)
         if png and np.isfinite(vmin) and vmax > vmin:
             src = gdal.Open(dst)
             a = src.GetRasterBand(1).ReadAsArray().astype(np.float64)
             src = None
-            a = np.where(a == nodata, vmin, a)
+            a = np.where(a == nodata, vmin, a)      # NoData = lowest value
             a = np.clip((a - vmin) / (vmax - vmin) * 65535.0, 0, 65535).astype(np.uint16)
             mem = gdal.GetDriverByName('MEM').Create('', out_w, out_h, 1, gdal.GDT_UInt16)
             mem.GetRasterBand(1).WriteArray(a)
@@ -359,6 +413,133 @@ class WarpDemToMap(QgsProcessingAlgorithm):
             feedback.pushInfo('PNG: 0 = {:.1f}, 65535 = {:.1f}'.format(vmin, vmax))
         feedback.setProgress(100)
         return {self.OUTPUT: dst, self.PNG: png, 'MIN': vmin, 'MAX': vmax}
+
+    def frame_rings(self, parameters, context, feedback, gt):
+        """Rings of the clip polygon in scan pixels."""
+        source = self.parameterAsSource(parameters, self.FRAME, context)
+        if source is None:
+            feedback.pushInfo('Map frame: detecting ...')
+            return [find_frame(self.map_path, True, feedback)]
+        ct = QgsCoordinateTransform(source.sourceCrs(), self.map_crs, self.ctx)
+        rings = []
+        for ft in source.getFeatures():
+            g = QgsGeometry(ft.geometry())
+            if g.isEmpty():
+                continue
+            g.transform(ct)
+            for part in (g.asMultiPolygon() if g.isMultipart() else [g.asPolygon()]):
+                for ring in part:
+                    x = np.array([q.x() for q in ring])
+                    y = np.array([q.y() for q in ring])
+                    rings.append(np.column_stack(core.invert_gt(gt, x, y)))
+        if not rings:
+            raise QgsProcessingException('The map frame layer has no polygon.')
+        feedback.pushInfo('Map frame: {} ring(s) from "{}"'.format(len(rings), source.sourceName()))
+        return rings
+
+
+def read_rgb(path, max_size=6000):
+    """Raster as h x w x 3 bytes, reduced. Returns the array and its scale."""
+    ds = gdal.Open(path)
+    if ds is None:
+        raise QgsProcessingException('Cannot open ' + path)
+    W, H = ds.RasterXSize, ds.RasterYSize
+    k = min(1.0, max_size / float(max(W, H)))
+    w, h = max(1, int(round(W * k))), max(1, int(round(H * k)))
+    table = ds.GetRasterBand(1).GetColorTable()
+
+    def band(n, alg):
+        return ds.GetRasterBand(n).ReadAsArray(0, 0, W, H, buf_xsize=w, buf_ysize=h, resample_alg=alg)
+
+    if ds.RasterCount >= 3:
+        a = [band(n, gdal.GRIORA_Average).astype(np.float32) for n in (1, 2, 3)]
+    elif table is not None:
+        lut = np.zeros((65536, 3), np.float32)
+        for n in range(table.GetCount()):
+            lut[n] = table.GetColorEntry(n)[:3]
+        c = lut[band(1, gdal.GRIORA_NearestNeighbour).astype(int)]
+        a = [c[..., 0], c[..., 1], c[..., 2]]
+    else:
+        a = [band(1, gdal.GRIORA_Average).astype(np.float32)] * 3
+    ds = None
+    top = max(float(v.max()) for v in a)
+    s = 255.0 if top <= 1.0 else (255.0 / top if top > 255.0 else 1.0)
+    rgb = np.stack([np.clip(v * s, 0, 255).astype(np.uint8) for v in a], axis=2)
+    return rgb, W / float(w), H / float(h)
+
+
+def find_frame(path, beyond, feedback):
+    """Detected map frame as (col, row) in pixels of the raster."""
+    rgb, fx, fy = read_rgb(path)
+    try:
+        res = frame.detect(rgb, beyond, feedback.pushInfo)
+    except frame.FrameError as e:
+        raise QgsProcessingException('Map frame: {} Draw the polygon by hand.'.format(e))
+    for t in res['warnings']:
+        feedback.reportError('WARNING: ' + t)
+    return res['polygon'] * np.array([fx, fy])
+
+
+class DetectMapFrame(QgsProcessingAlgorithm):
+    INPUT = 'INPUT'
+    BEYOND = 'BEYOND'
+    OUTPUT = 'OUTPUT'
+
+    def tr(self, s):
+        return QCoreApplication.translate('DetectMapFrame', s)
+
+    def createInstance(self):
+        return DetectMapFrame()
+
+    def name(self):
+        return 'detectmapframe'
+
+    def displayName(self):
+        return self.tr('Detect map frame')
+
+    def icon(self):
+        return QIcon(ICON)
+
+    def shortHelpString(self):
+        return self.tr(
+            'Finds the map itself on a scanned sheet, without title, legend, margins and dark '
+            'scan borders, and writes it as a polygon. The polygon follows the innermost frame '
+            'line, paper distortion included.\n\n'
+            'Parts beyond the frame: coloured map parts drawn over the frame line are included.\n\n'
+            'Sheets cropped at the frame: the edge of the scan is used, without the dark border.\n\n'
+            'Always look at the result. The polygon can be edited like any other layer, then used '
+            'in "Warp DEM to old map".'
+        )
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(QgsProcessingParameterRasterLayer(self.INPUT, self.tr('Map (georeferenced)')))
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.BEYOND, self.tr('Include map parts drawn beyond the frame'), defaultValue=True))
+        self.addParameter(QgsProcessingParameterFeatureSink(self.OUTPUT, self.tr('Map frame'), POLYGONS))
+
+    def processAlgorithm(self, parameters, context, feedback):
+        layer = self.parameterAsRasterLayer(parameters, self.INPUT, context)
+        if layer is None:
+            raise QgsProcessingException('Invalid raster')
+        path = core.layer_path(layer)
+        gt, _ = core.pixel_geotransform(path)
+        p = find_frame(path, self.parameterAsBool(parameters, self.BEYOND, context), feedback)
+        x, y = core.apply_gt(gt, p[:, 0], p[:, 1])
+        ring = [QgsPointXY(float(a), float(b)) for a, b in zip(x, y)]
+        ring.append(ring[0])
+        fields = QgsFields()
+        fields.append(QgsField('map', QVariant.String))
+        sink, dest = self.parameterAsSink(parameters, self.OUTPUT, context, fields,
+                                          QgsWkbTypes.Polygon, layer.crs())
+        if sink is None:
+            raise QgsProcessingException('Cannot create the output layer')
+        ft = QgsFeature(fields)
+        ft.setGeometry(QgsGeometry.fromPolygonXY([ring]))
+        ft.setAttributes([layer.name()])
+        sink.addFeature(ft)
+        del sink
+        feedback.pushInfo('Frame polygon: {} vertices'.format(len(p)))
+        return {self.OUTPUT: dest}
 
 
 def read_gray(path, max_width=7000):
