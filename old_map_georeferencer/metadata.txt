@@ -4,7 +4,7 @@ qgisMinimumVersion=3.22
 supportsQt6=True
 description=Georeference old maps in their own projection, fitted from graticule points, without resampling.
 about=Click graticule intersections, enter lon/lat, and the plugin fits the map projection (conic, azimuthal, polyconic, Bonne, ...) including its parameters. The scan is placed with shift/scale/rotation only, so pixels stay intact. The fitted CRS is registered as a user CRS and set as project CRS. Warp DEM to old map bends a DEM into the scan pixel grid using the GCP residuals, so relief lines up with printed coastlines (e.g. for 3D rendering). Auto grid finds the 1 km grid of Romanian 1:20 000 Lambert-Cholesky sheets automatically, after the method described by Rus et al. (2010). Find frame outlines the map itself, without title, legend and margins, and Warp DEM clips the relief to it. Also available as Processing algorithms.
-version=0.4.0
+version=0.4.1
 author=Răzvan Dogaru
 email=
 category=Raster
@@ -14,5 +14,6 @@ tags=georeferencing,historical maps,projection,graticule,raster
 homepage=https://github.com/razvan2404/old-map-georeferencer
 repository=https://github.com/razvan2404/old-map-georeferencer
 tracker=https://github.com/razvan2404/old-map-georeferencer/issues
-changelog=0.4.0 - Find frame: detects the map frame as an editable polygon. Warp DEM clips the relief to it automatically and can remove the pedestal.
+changelog=0.4.1 - Warp DEM: cubic interpolation from the original DEM cells, without terraces when the DEM is in another CRS. The 16-bit PNG stores its elevation range.
+    0.4.0 - Find frame: detects the map frame as an editable polygon. Warp DEM clips the relief to it automatically and can remove the pedestal.
     0.3.1 - First public version.

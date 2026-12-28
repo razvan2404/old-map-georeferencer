@@ -28,7 +28,6 @@ from qgis.core import (
     QgsProcessingUtils,
     QgsRasterFileWriter,
     QgsRasterPipe,
-    QgsRasterProjector,
     QgsRectangle,
     QgsProcessingParameterEnum,
     QgsProcessingParameterFile,
@@ -313,27 +312,34 @@ class WarpDemToMap(QgsProcessingAlgorithm):
         GX, GY, step = warp.coarse_grid(gt, tps, map_w, map_h, out_w, out_h)
         feedback.setProgress(5)
 
-        # DEM in the map CRS over the needed extent
-        res = abs(gt[1]) * f
-        pad = 4 * res
-        xmin, xmax = float(GX.min()) - pad, float(GX.max()) + pad
-        ymin, ymax = float(GY.min()) - pad, float(GY.max()) + pad
-        ncols = int(math.ceil((xmax - xmin) / res))
-        nrows = int(math.ceil((ymax - ymin) / res))
-        feedback.pushInfo('Reading DEM: {} x {} px in the map CRS ...'.format(ncols, nrows))
-        tmp = QgsProcessingUtils.generateTempFilename('dem_in_map_crs.tif')
+        # The same points in the DEM's own CRS. The DEM is read in its own pixels and
+        # interpolated once, so its cells do not turn into steps.
+        to_dem = QgsCoordinateTransform(self.map_crs, self.dem_crs, self.ctx)
+        shape = GX.shape
+        pts = [to_dem.transform(QgsPointXY(float(a), float(b))) for a, b in zip(GX.ravel(), GY.ravel())]
+        GX = np.array([q.x() for q in pts]).reshape(shape)
+        GY = np.array([q.y() for q in pts]).reshape(shape)
+        box = (float(GX.min()), float(GY.min()), float(GX.max()), float(GY.max()))
+        native = None
+        if self.dem_provider.name() == 'gdal':
+            e = self.dem_provider.extent()
+            native = (e.xMinimum(), e.yMinimum(), e.xMaximum(), e.yMaximum(),
+                      self.dem_provider.xSize(), self.dem_provider.ySize())
+        window = warp.dem_window(box, out_w, out_h, native)
+        if window is None:
+            raise QgsProcessingException('The DEM does not cover the map.')
+        xmin, ymin, xmax, ymax, ncols, nrows = window
+        feedback.pushInfo('Reading DEM: {} x {} px in its own CRS ...'.format(ncols, nrows))
+        tmp = QgsProcessingUtils.generateTempFilename('dem_window.tif')
         pipe = QgsRasterPipe()
         pipe.set(self.dem_provider)
-        projector = QgsRasterProjector()
-        projector.setCrs(self.dem_crs, self.map_crs, self.ctx)
-        pipe.set(projector)
         writer = QgsRasterFileWriter(tmp)
         writer.setOutputFormat('GTiff')
         extent = QgsRectangle(xmin, ymin, xmax, ymax)
         try:
-            err = writer.writeRaster(pipe, ncols, nrows, extent, self.map_crs, self.ctx)
+            err = writer.writeRaster(pipe, ncols, nrows, extent, self.dem_crs, self.ctx)
         except TypeError:
-            err = writer.writeRaster(pipe, ncols, nrows, extent, self.map_crs)
+            err = writer.writeRaster(pipe, ncols, nrows, extent, self.dem_crs)
         if not (err == 0 or str(err).endswith(('NoError', 'Success'))):
             raise QgsProcessingException('Could not read the DEM ({})'.format(err))
         if feedback.isCanceled():
@@ -369,7 +375,7 @@ class WarpDemToMap(QgsProcessingAlgorithm):
             i1 = min(out_h, i0 + block)
             Xb = warp.interp_rows(GX, step, i0, i1, out_w)
             Yb = warp.interp_rows(GY, step, i0, i1, out_w)
-            vals = warp.bilinear(dem, valid, dem_gt, Xb, Yb, nodata)
+            vals = warp.cubic(dem, valid, dem_gt, Xb, Yb, nodata)
             if rings is not None:
                 ins = frame.inside_rows(rings, i0, i1, out_w)
                 missing += int((ins & (vals == nodata)).sum())
@@ -408,7 +414,8 @@ class WarpDemToMap(QgsProcessingAlgorithm):
             a = np.clip((a - vmin) / (vmax - vmin) * 65535.0, 0, 65535).astype(np.uint16)
             mem = gdal.GetDriverByName('MEM').Create('', out_w, out_h, 1, gdal.GDT_UInt16)
             mem.GetRasterBand(1).WriteArray(a)
-            gdal.GetDriverByName('PNG').CreateCopy(png, mem)
+            gdal.GetDriverByName('PNG').CreateCopy(
+                png, mem, 0, ['DESCRIPTION=elevation {:.3f} {:.3f}'.format(vmin, vmax)])
             mem = None
             feedback.pushInfo('PNG: 0 = {:.1f}, 65535 = {:.1f}'.format(vmin, vmax))
         feedback.setProgress(100)

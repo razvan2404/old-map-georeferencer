@@ -141,3 +141,60 @@ def bilinear(arr, valid, gt, X, Y, nodata):
     m = den > 1e-9
     out[m] = num[m] / den[m]
     return out
+
+
+def dem_window(box, out_w, out_h, native=None, limit=80e6):
+    """Part of the DEM to read: xmin, ymin, xmax, ymax, columns, rows.
+    native = (xmin, ymin, xmax, ymax, columns, rows) of a file: the window then
+    follows its pixels, every k-th one if the DEM is finer than the output."""
+    x0, y0, x1, y1 = box
+    rx, ry = (x1 - x0) / out_w, (y1 - y0) / out_h
+    if native is None or native[4] <= 0 or native[5] <= 0:
+        x0, x1, y0, y1 = x0 - 4 * rx, x1 + 4 * rx, y0 - 4 * ry, y1 + 4 * ry
+        return x0, y0, x1, y1, int(math.ceil((x1 - x0) / rx)), int(math.ceil((y1 - y0) / ry))
+    nx0, ny0, nx1, ny1, nc, nr = native
+    px, py = (nx1 - nx0) / nc, (ny1 - ny0) / nr
+    k = max(1, int(min(rx / px, ry / py)))
+    while (x1 - x0) / (px * k) * (y1 - y0) / (py * k) > limit:
+        k += 1
+    c0 = max(0, int(math.floor((x0 - nx0) / px)) - 3 * k)
+    c1 = min(nc, int(math.ceil((x1 - nx0) / px)) + 3 * k)
+    r0 = max(0, int(math.floor((ny1 - y1) / py)) - 3 * k)
+    r1 = min(nr, int(math.ceil((ny1 - y0) / py)) + 3 * k)
+    cols, rows = (c1 - c0) // k, (r1 - r0) // k
+    if cols < 1 or rows < 1:
+        return None
+    c1, r1 = c0 + cols * k, r0 + rows * k
+    return nx0 + c0 * px, ny1 - r1 * py, nx0 + c1 * px, ny1 - r0 * py, cols, rows
+
+
+def cubic(arr, valid, gt, X, Y, nodata):
+    """Cubic convolution (Catmull-Rom) at map coordinates, kept within the range
+    of the cells used. Next to missing cells it falls back to bilinear."""
+    out = bilinear(arr, valid, gt, X, Y, nodata)
+    h, w = arr.shape
+    if h < 4 or w < 4:
+        return out
+    c = (X - gt[0]) / gt[1] - 0.5
+    r = (Y - gt[3]) / gt[5] - 0.5
+    c0, r0 = np.floor(c).astype(np.int64), np.floor(r).astype(np.int64)
+    m = (c0 >= 1) & (c0 < w - 2) & (r0 >= 1) & (r0 < h - 2)
+    c0, r0, tc, tr = c0[m], r0[m], (c - np.floor(c))[m], (r - np.floor(r))[m]
+
+    def weights(t):
+        return (((-0.5 * t + 1.0) * t - 0.5) * t, (1.5 * t - 2.5) * t * t + 1.0,
+                ((-1.5 * t + 2.0) * t + 0.5) * t, (0.5 * t - 0.5) * t * t)
+
+    wc, wr = weights(tc), weights(tr)
+    total = np.zeros(c0.shape)
+    low, high = np.full(c0.shape, np.inf), np.full(c0.shape, -np.inf)
+    good = np.ones(c0.shape, dtype=bool)
+    for i in range(4):
+        for j in range(4):
+            v = arr[r0 + i - 1, c0 + j - 1]
+            good &= valid[r0 + i - 1, c0 + j - 1]
+            total += wr[i] * wc[j] * v
+            np.minimum(low, v, out=low)
+            np.maximum(high, v, out=high)
+    out[m] = np.where(good, np.clip(total, low, high), out[m])
+    return out
